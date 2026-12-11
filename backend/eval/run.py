@@ -19,7 +19,8 @@ endpoint such as Ollama needs no key):
 
 `--sql-only` scores accuracy on the generated SQL without writing an answer,
 which uses about a third of the tokens. `--resume` keeps finished cases and
-`--wait-on-limit` sleeps through a provider's rate limit.
+`--wait-on-limit` sleeps through a provider's rate limit. `--prompts-out`
+saves each case's first SQL prompt as JSON lines, for `training/bench/`.
 """
 
 from __future__ import annotations
@@ -48,9 +49,11 @@ from app.core.exceptions import LLMError, LLMRateLimitError, PlatformError
 from app.core.logging import configure_logging
 from app.db.models import Company, QueryLog
 from app.db.session import get_engine, get_session_factory
+from app.observability.aggregation import percentile
 from app.observability.metrics import track_request
 from app.schemas import QueryResponse, RequestUsage
 from app.services.llm import endpoint_kind
+from eval.recording import RecordingChatModel, first_reply_valid, first_sql_call
 
 HERE = Path(__file__).parent
 
@@ -80,6 +83,8 @@ class CaseResult:
     cache_hits: int = 0
     llm_calls: int = 0
     detail: str | None = None  # internal error text, for diagnosing failures
+    sql_ms: float | None = None  # the sql_generation stage, retries and repairs included
+    json_first_try: bool | None = None  # first SQL reply valid JSON; None if not scored
 
 
 # Failures caused by the model provider rather than the pipeline: rerun on --resume.
@@ -181,6 +186,7 @@ async def run_sql_case(services: ServiceContainer, case: dict[str, Any]) -> Case
         cache_hits=metrics.cache_hits,
         llm_calls=len(metrics.llm_calls),
         detail=detail,
+        sql_ms=metrics.stages_ms.get("sql_generation"),
     )
 
 
@@ -272,6 +278,23 @@ async def run_case(services: ServiceContainer, case: dict[str, Any]) -> CaseResu
     )
 
 
+def _structured_output_lines(results: list[CaseResult], meta: dict[str, Any]) -> list[str]:
+    scored = [r.json_first_try for r in results if r.json_first_try is not None]
+    timed = [r.sql_ms for r in results if r.sql_ms is not None]
+    lines = []
+    if scored:
+        lines.append(
+            f"- **Structured output:** the first SQL reply was valid JSON in "
+            f"{sum(scored)}/{len(scored)} cases (`{meta.get('structured_output', '?')}` mode)."
+        )
+    if timed:
+        lines.append(
+            f"- **SQL generation:** p50 {percentile(timed, 50):,.0f} ms, "
+            f"p95 {percentile(timed, 95):,.0f} ms over {len(timed)} cases, retries included."
+        )
+    return lines
+
+
 def render_markdown(results: list[CaseResult], meta: dict[str, Any]) -> str:
     passed = sum(r.passed for r in results)
     accuracy = [r for r in results if r.kind == "accuracy"]
@@ -324,6 +347,7 @@ def render_markdown(results: list[CaseResult], meta: dict[str, Any]) -> str:
         f"${sum(r.cost_usd for r in results):.4f} estimated, "
         f"{sum(r.cache_hits for r in results)} of {sum(r.llm_calls for r in results)} "
         "LLM calls served from cache.",
+        *_structured_output_lines(results, meta),
         "",
         "| # | Case | Question | Result | Rows | Latency | Cited | Claims flagged | Tokens "
         "| Check |",
@@ -373,6 +397,9 @@ async def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--wait-on-limit", action="store_true", help="Sleep through provider rate limits."
     )
+    parser.add_argument(
+        "--prompts-out", type=Path, help="Save each case's first SQL prompt here (JSON lines)."
+    )
     args = parser.parse_args(argv)
 
     settings = get_settings()
@@ -398,6 +425,9 @@ async def main(argv: list[str] | None = None) -> int:
         cases = [c for c in cases if c["id"] in args.only]
 
     services = build_services(settings)
+    recorder = RecordingChatModel(services.chat_model)
+    services.chat_model = recorder
+    prompts: list[dict[str, str]] = []
     try:
         services.vector_store.warm_up()
         if services.vector_store.size == 0:
@@ -409,6 +439,7 @@ async def main(argv: list[str] | None = None) -> int:
                 results.append(finished[case["id"]])
                 continue
             while True:
+                mark = len(recorder.calls)
                 try:
                     accuracy = case.get("kind", "accuracy") == "accuracy"
                     result = await (
@@ -423,6 +454,10 @@ async def main(argv: list[str] | None = None) -> int:
                     delay = (exc.retry_after_seconds or 600.0) + 30.0
                     print(f"[wait] rate limited, sleeping {delay:.0f}s", flush=True)
                     await asyncio.sleep(delay)
+            first = first_sql_call(recorder.calls[mark:])
+            result.json_first_try = first_reply_valid(first)
+            if first is not None:
+                prompts.append({"id": case["id"], "system": first.system, "user": first.user})
             results.append(result)
             results_path.parent.mkdir(parents=True, exist_ok=True)
             results_path.write_text(
@@ -446,6 +481,7 @@ async def main(argv: list[str] | None = None) -> int:
         "retrieval": services.schema_indexer.mode,
         "verification": settings.verification_mode,
         "sql_only": args.sql_only,
+        "structured_output": settings.llm_structured_output,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(render_markdown(results, meta) + "\n", encoding="utf-8")
@@ -453,6 +489,11 @@ async def main(argv: list[str] | None = None) -> int:
         json.dumps({"meta": meta, "results": [asdict(r) for r in results]}, indent=2, default=str),
         encoding="utf-8",
     )
+    if args.prompts_out:
+        args.prompts_out.parent.mkdir(parents=True, exist_ok=True)
+        args.prompts_out.write_text(
+            "".join(json.dumps(p) + "\n" for p in prompts), encoding="utf-8"
+        )
     passed = sum(r.passed for r in results)
     print(f"\n{passed}/{len(results)} passed -> {args.out}")
     return 0 if passed == len(results) else 1
