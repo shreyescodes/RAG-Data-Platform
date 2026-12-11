@@ -45,3 +45,12 @@ Thumbs.db
 # Playwright
 playwright-report/
 test-results/
+
+# Voice build: generated data, recordings, training runs and model weights.
+# training/data/ holds code, so re-include it past the data/ rule above.
+!training/data/
+training/data/out/
+training/data/recordings/
+training/runs/
+models/
+training/bench/out/
