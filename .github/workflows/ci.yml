@@ -87,6 +87,37 @@ jobs:
           python -m eval.hallucination --out "$RUNNER_TEMP/evaluation-hallucination.md"
           python -m eval.retrieval --out "$RUNNER_TEMP/evaluation-retrieval.md"
 
+  training:
+    name: Training tools (lint, types, tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: training
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv==0.13.7
+
+      # Linux gets no Mac-only packages (MLX): the code imports them lazily.
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Type check
+        run: uv run mypy
+
+      - name: Tests
+        run: uv run pytest
+
   frontend:
     name: Frontend (lint, tests, build) on Node ${{ matrix.node }}
     runs-on: ubuntu-latest

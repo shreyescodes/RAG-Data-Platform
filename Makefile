@@ -1,10 +1,14 @@
 .DEFAULT_GOAL := help
 .PHONY: help install dev-backend dev-frontend migrate seed index lint format typecheck \
         test test-backend test-frontend test-e2e eval eval-offline eval-retrieval eval-hallucination \
-        check docker-up docker-up-ollama docker-down clean
+        check check-training bench-local docker-up docker-up-ollama docker-down clean
 
 BACKEND  := cd backend &&
 FRONTEND := cd frontend &&
+TRAINING := cd training &&
+# Mac-only packages (MLX) are installed on macOS only; Linux runs the tests without them.
+TRAINING_EXTRAS := $(if $(filter Darwin,$(shell uname -s)),--extra mac,)
+BENCH_SERVER ?= mlx_lm
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
@@ -62,7 +66,22 @@ eval-hallucination: ## Hallucination detector on labelled claims (no DB or LLM)
 
 eval-offline: eval-retrieval eval-hallucination ## Every evaluation that needs no database or LLM
 
-check: lint typecheck test ## Everything CI runs (except Docker builds)
+check-training: ## Lint, type-check and test training/ (uv; no GPU needed)
+	$(TRAINING) uv run --locked $(TRAINING_EXTRAS) ruff check . && uv run ruff format --check .
+	$(TRAINING) uv run --locked $(TRAINING_EXTRAS) mypy
+	$(TRAINING) uv run --locked $(TRAINING_EXTRAS) pytest
+
+bench-local: ## Benchmark the base models on this Mac, plugged in (needs a seeded DB)
+	$(TRAINING) uv sync --locked --extra mac
+	$(TRAINING) uv run python -m bench.prepare
+	$(TRAINING) uv run python -m bench.gguf
+	$(TRAINING) uv run python -m bench.checks
+	$(TRAINING) uv run python -m bench.runner stack
+	$(TRAINING) uv run python -m bench.runner prompts
+	$(TRAINING) uv run python -m bench.runner run --server $(BENCH_SERVER) --runs 3
+	$(TRAINING) uv run python -m bench.aggregate --server $(BENCH_SERVER)
+
+check: lint typecheck test check-training ## Everything CI runs (except Docker builds)
 
 docker-up: ## Build and start the full stack
 	docker compose up -d --build
