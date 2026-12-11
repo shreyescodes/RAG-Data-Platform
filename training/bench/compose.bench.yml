@@ -1,0 +1,7 @@
+# Added on top of docker-compose.yml by `python -m bench.runner`.
+# The backend image leaves out eval/, so mount it read-only for the benchmark.
+# Relative paths resolve from the repo root (the first compose file's folder).
+services:
+  backend:
+    volumes:
+      - ./backend/eval:/app/eval:ro
